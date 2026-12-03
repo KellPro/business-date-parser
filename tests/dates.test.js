@@ -1515,9 +1515,13 @@ test('zoned datetime: 1945-09-30 01:30 CPT is the war-offset occurrence', t => {
 });
 
 test('zoned datetime: offset time parts express in timeZone', t => {
-  const result = parseZonedDateAndTime('y 08:22:34+0200', {timeZone: 'America/Chicago'});
-  t.is(result.timeZoneId, 'America/Chicago');
-  t.is(result.hour, 1);
+  const timeZone = 'America/Chicago';
+  const result = parseZonedDateAndTime('y 08:22:34+0200', {timeZone});
+  const yesterday = Temporal.Now.zonedDateTimeISO(timeZone).subtract({days: 1});
+  const expected = Temporal.Instant.from(`${yesterday.toPlainDate()}T08:22:34+02:00`)
+    .toZonedDateTimeISO(timeZone);
+  t.is(result.timeZoneId, timeZone);
+  t.is(result.hour, expected.hour);
   t.is(result.minute, 22);
   t.is(result.second, 34);
 });
