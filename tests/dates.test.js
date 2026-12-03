@@ -1052,6 +1052,44 @@ test('zoned datetime: RFC 9557 bracket round-trip', t => {
   t.is(result.timeZoneId, original.timeZoneId);
 });
 
+// --- System rules: Date.prototype.toString() ---
+
+test('zoned datetime: Date.prototype.toString()', t => {
+  const result = parseZonedDateAndTime('Thu Dec 03 2026 13:27:43 GMT-0600 (Central Standard Time)', {timeZone: 'America/Chicago'});
+  t.true(result instanceof Temporal.ZonedDateTime);
+  t.is(result.epochMilliseconds, Date.UTC(2026, 11, 3, 19, 27, 43));
+  t.is(result.timeZoneId, 'America/Chicago');
+  t.is(result.hour, 13);
+  t.is(result.minute, 27);
+  t.is(result.second, 43);
+});
+
+test('datetime: Date.prototype.toString() returns the same instant', t => {
+  const input = 'Thu Dec 03 2026 13:27:43 GMT-0600 (Central Standard Time)';
+  t.is(parseDateAndTime(input).getTime(), Date.UTC(2026, 11, 3, 19, 27, 43));
+  t.is(parseDate(input).getTime(), Date.UTC(2026, 11, 3, 19, 27, 43));
+  t.falsy(parseTime(input));
+});
+
+test('zoned datetime: Date.prototype.toString() keeps the instant with resultTimeZone', t => {
+  const input = 'Thu Dec 03 2026 13:27:43 GMT-0600 (Central Standard Time)';
+  const result = parseZonedDateAndTime(input, {resultTimeZone: 'UTC'});
+  t.is(result.epochMilliseconds, Date.UTC(2026, 11, 3, 19, 27, 43));
+  t.is(result.timeZoneId, 'UTC');
+});
+
+test('zoned datetime: Date.prototype.toString() with a zero offset', t => {
+  const result = parseZonedDateAndTime('Thu Dec 03 2026 19:27:43 GMT+0000 (Coordinated Universal Time)', {timeZone: 'UTC'});
+  t.true(result instanceof Temporal.ZonedDateTime);
+  t.is(result.epochMilliseconds, Date.UTC(2026, 11, 3, 19, 27, 43));
+  t.is(result.timeZoneId, 'UTC');
+});
+
+test('zoned datetime: malformed Date.prototype.toString() returns null', t => {
+  t.falsy(parseZonedDateAndTime('Thu Dec 03 2026 13:27:43 GMT-060 (Central Standard Time)'));
+  t.falsy(parseZonedDateAndTime('Thu Dec 03 2026 13:27:43 GMT-0600 (Central Standard Time) extra'));
+});
+
 test('zoned datetime: 2025-01-01 12:00:00.000 CST', t => {
   const result = parseZonedDateAndTime('2025-01-01 12:00:00.000 CST');
   t.true(result instanceof Temporal.ZonedDateTime);
@@ -1566,6 +1604,7 @@ test('zoned datetime: requireTimeZone agrees with the parse rules', t => {
     '2016-02-01 11:19:16 -02:00',
     '2022-02-01 12:00 Z',
     '2000-06-15 12:00:00 GMT+0',
+    'Thu Dec 03 2026 13:27:43 GMT-0600 (Central Standard Time)',
     '1/1/2020 08:22:34.028 CST',
     '1/1/2020 08:22:34.028+0200',
     '1/1/2025 10:00 Etc/GMT+5',

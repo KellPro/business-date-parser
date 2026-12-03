@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `parseZonedDateAndTime()` accepts a `local @ zone` separator.
+- `parseZonedDateAndTime()` accepts the `Date.prototype.toString()` form, including a `GMT±HHmm` offset before a display name.
 - A zoneless ISO date-time is interpreted in `timeZone`, not the machine zone.
 - Known abbreviations use IANA zone rules, including optional seconds and daylight/standard disambiguation.
 - A zone token on a shorthand or slash-date time (`y 08:36 CDT`, `1/1/2020 08:22:34.028 CST`) names the result's zone instead of being dropped. Unknown tokens return `null`.

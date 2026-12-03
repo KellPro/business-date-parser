@@ -58,6 +58,10 @@ const trailingZoneNamePattern = new RegExp(`(?:^|[^A-Za-z/_])(${zoneNameSource})
 // read as offsets.
 const offsetAfterTimeSource = '\\d{1,2}:\\d{2}[^+-]*[+-]\\d{1,4}(?::?\\d{2})?';
 
+// Date.prototype.toString() emits a weekday, month, day, year, time,
+// GMT offset, and a display name in parentheses. The offset fixes the instant.
+const dateToStringPattern = /^[A-Za-z]{3} [A-Za-z]{3} \d{2} \d{4} \d{2}:\d{2}:\d{2} GMT[+-]\d{4}(?:\s*\([^)]*\))?$/;
+
 // Z (not as the end of a word) or a numeric offset after a time.
 const trailingOffsetPattern = new RegExp(`(?:(?<![A-Za-z])Z|${offsetAfterTimeSource})$`, 'i');
 
@@ -75,7 +79,7 @@ function resolveZoneName(zoneName) {
 // numeric offset, or a zone name (including after an "@" separator). A zone
 // name the parser cannot resolve still counts; the rules return null for it.
 function hasZoneDesignator(input) {
-  return /\[[^\]]*\]$/.test(input) || trailingOffsetPattern.test(input) || trailingZoneNamePattern.test(input);
+  return /\[[^\]]*\]$/.test(input) || trailingOffsetPattern.test(input) || trailingZoneNamePattern.test(input) || dateToStringPattern.test(input);
 }
 
 function calculateFullYear(input) {
@@ -364,6 +368,13 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
       // time, and a trailing offset. Anything else must not match so it can
       // fall through to the space split below.
       regex: new RegExp(`^\\d{4}-\\d{2}-\\d{2}.*\\s${offsetAfterTimeSource}$`, 'i'),
+      parse: (matches, input) => {
+        return systemParseDate(input, timeZone);
+      }
+    },
+    {
+      // Date.prototype.toString() is one full value, and Date parses it.
+      regex: dateToStringPattern,
       parse: (matches, input) => {
         return systemParseDate(input, timeZone);
       }
