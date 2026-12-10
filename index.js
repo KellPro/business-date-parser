@@ -80,6 +80,20 @@ const dateToStringPattern = /^[A-Za-z]{3} [A-Za-z]{3} \d{2} \d{4} \d{2}:\d{2}:\d
 // Z (not as the end of a word) or a numeric offset after a time.
 const trailingOffsetPattern = new RegExp(`(?:(?<![A-Za-z])Z|${offsetAfterTimeSource})$`, 'i');
 
+// The parse-rule patterns assembled from the shared pieces above. They are
+// module level so each is compiled once at load rather than on every parse.
+
+// Full date, a T or space, a time, then a zone name after a space or "@"
+// separator, for example "2000-01-01 00:00:00 @ America/Chicago".
+const zonedDateTimeWithZoneNamePattern = new RegExp(`^(\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2})?(?:\\.\\d+)?)\\s+(?:@\\s+)?(${zoneNameSource})$`, 'i');
+
+// A full date, time, and trailing offset that Date.parse can own entirely,
+// such as "2000-01-01 11:19:16 GMT+0".
+const fullDateWithTrailingOffsetPattern = new RegExp(`^\\d{4}-\\d{2}-\\d{2}.*\\s${offsetAfterTimeSource}$`, 'i');
+
+// Shorthand time with an optional trailing zone name: "9:30pm CST".
+const timeWithZoneNamePattern = new RegExp(`^(\\d{1,2})[:.,;\\-]?(\\d{1,2})?[:.,;\\-]?(\\d{1,2})?[:.,;\\-]?(\\d{1,3})?[:.,;\\-]?\\s*([ap]m?(?=\\s|$))?(?:\\s+(${zoneNameSource}))?$`, 'i');
+
 function trailingZoneName(input) {
   return input.match(trailingZoneNamePattern)?.[1];
 }
@@ -200,8 +214,27 @@ function adjustForMeridiem(hours, meridiem) {
   return hours.toString();
 }
 
+// Gregorian month lengths, February adjusted for leap years below.
+const monthLengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function isLeapYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+// Clamps the day to the last day of the month. An invalid year or month
+// throws, as the Temporal.PlainYearMonth this replaces did, so a bad month
+// fails the parse instead of quietly moving the date. Every year the rules
+// build is a four-digit year, so the ISO year range cannot be exceeded here.
 function limitDayToLastOfMonth(year, month, day) {
-  const lastDay = new Temporal.PlainYearMonth(parseInt(year, 10), parseInt(month, 10)).daysInMonth;
+  const parsedYear = parseInt(year, 10);
+  const parsedMonth = parseInt(month, 10);
+  if (!Number.isInteger(parsedYear)) {
+    throw new RangeError(`Invalid year: ${year}`);
+  }
+  if (!Number.isInteger(parsedMonth) || parsedMonth < 1 || parsedMonth > 12) {
+    throw new RangeError(`Invalid month: ${month}`);
+  }
+  const lastDay = parsedMonth === 2 && isLeapYear(parsedYear) ? 29 : monthLengths[parsedMonth - 1];
   return Math.min(day, lastDay);
 }
 
@@ -273,24 +306,152 @@ function isMidnight(zonedDateTime) {
     && nanosecond === 0;
 }
 
+// A shared empty list for the parse functions that have no reject rules, so
+// their call sites keep the same signature without allocating a list.
+const noRejectRules = [];
+
+function anyRuleMatches(rules, input) {
+  for (const rule of rules) {
+    if (rule.regex.test(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns the regex match for one rule, or null. A non-global regex is exec'd
+// once so the match is used as is; a global regex goes through String.match,
+// which returns every match and leaves lastIndex at zero, as it did before.
+function matchRule(rule, input) {
+  return rule.regex.global ? input.match(rule.regex) : rule.regex.exec(input);
+}
+
 // Returns {matched, value}. matched says whether any rule claimed the input;
 // value is the rule's parse result, null when the input was rejected or could
 // not be parsed. Callers use matched to tell a claimed-but-unparseable input
 // (a final null) apart from one no rule claimed (fall through to looser rules).
-function testForMatches(input = '', userRules = [], systemRules = [], userRejectRules = [], systemRejectRules = []) {
-  for (const syntax of [...userRejectRules, ...systemRejectRules]) {
-    if (syntax.regex.test(input)) {
-      return {matched: true, value: null};
+// User rules run before the system rules and keep their (matches, input)
+// signature; system rules also receive the context they parse against.
+function testForMatches(input = '', userRules = [], systemRules = [], userRejectRules = [], systemRejectRules = [], context = {}) {
+  if (anyRuleMatches(userRejectRules, input) || anyRuleMatches(systemRejectRules, input)) {
+    return {matched: true, value: null};
+  }
+  for (const rule of userRules) {
+    const matches = matchRule(rule, input);
+    if (matches) {
+      return {matched: true, value: rule.parse(matches, input, context)};
     }
   }
-  for (const syntax of [...userRules, ...systemRules]) {
-    if (syntax.regex.test(input)) {
-      const matches = input.match(syntax.regex);
-      return {matched: true, value: syntax.parse(matches, input)};
+  for (const rule of systemRules) {
+    const matches = matchRule(rule, input);
+    if (matches) {
+      return {matched: true, value: rule.parse(matches, input, context)};
     }
   }
   return {matched: false, value: null};
 }
+
+// Parse rules for parseZonedDateAndTime, run in order. Each takes
+// (matches, input, context) where context holds the resolved timeZone.
+const dateAndTimeRules = [
+  {
+    regex: /^c$/i,
+    parse: (matches, input, context) => {
+      return nowZoned(context.timeZone);
+    }
+  },
+  {
+    // Full date, a T or space, a time, then a zone introduced by a space or
+    // "@" separator, for example "2000-01-01 00:00:00 @ America/Chicago".
+    // Must run before the ISO rule below: Temporal.Instant.from throws on
+    // trailing text and brackets, and that throw falls back to
+    // systemParseDate, which drops the zone. A zone name we cannot resolve
+    // returns null.
+    regex: zonedDateTimeWithZoneNamePattern,
+    parse: (matches) => {
+      const zoneName = matches[2];
+      const ianaTimeZone = resolveZoneName(zoneName);
+      if (!ianaTimeZone) {
+        return null;
+      }
+      try {
+        return Temporal.ZonedDateTime.from(`${matches[1]}[${ianaTimeZone}]`, {
+          disambiguation: abbreviationDisambiguation(zoneName)
+        });
+      } catch {
+        return null;
+      }
+    }
+  },
+  {
+    // Must run before the ISO rule below: Temporal.Instant.from throws on bracket
+    // annotations, and that throw falls back to systemParseDate which drops the zone.
+    regex: /\[.+]$/,
+    parse: (matches, input) => {
+      try {
+        return Temporal.ZonedDateTime.from(input);
+      } catch {
+        return null;
+      }
+    }
+  },
+  {
+    regex: /^\d{4}-\d{2}-\d{2}T.+$/,
+    parse: (matches, input, context) => {
+      let instant;
+      let plainDateTime;
+      try {
+        instant = Temporal.Instant.from(input);
+      } catch {
+        // Instant.from failed: the string names no offset, or is malformed.
+        try {
+          plainDateTime = Temporal.PlainDateTime.from(input);
+        } catch {
+          return null;
+        }
+      }
+      if (instant) {
+        // A bad timeZone option throws here on purpose: the input named an
+        // offset, so a zone the caller cannot resolve is a caller error.
+        return instant.toZonedDateTimeISO(context.timeZone);
+      }
+      // Zoneless ISO: interpret in timeZone, never in the machine zone.
+      return plainDateTime.toZonedDateTime(context.timeZone);
+    }
+  },
+  {
+    regex: /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)\s*(Z|[+-]\d{2}(?::?\d{2})?)$/i,
+    parse: (matches, input, context) => {
+      const offset = matches[3].toUpperCase() === 'Z' ? '+00:00' : normalizeOffset(matches[3]);
+      let instant;
+      try {
+        instant = Temporal.Instant.from(`${matches[1]}T${matches[2]}${offset}`);
+      } catch {
+        return null;
+      }
+      // A bad timeZone option throws here on purpose: the input named an
+      // offset, so a zone the caller cannot resolve is a caller error.
+      return instant.toZonedDateTimeISO(context.timeZone);
+    }
+  },
+  {
+    // Date.parse accepts offsets such as GMT+0 that the offset rule does
+    // not. The regex claims only shapes it can fully own: a full date, a
+    // time, and a trailing offset. Anything else must not match so it can
+    // fall through to the space split below.
+    regex: fullDateWithTrailingOffsetPattern,
+    parse: (matches, input, context) => {
+      return systemParseDate(input, context.timeZone);
+    }
+  },
+  {
+    // Date.prototype.toString() is one full value, and Date parses it.
+    regex: dateToStringPattern,
+    parse: (matches, input, context) => {
+      return systemParseDate(input, context.timeZone);
+    }
+  }
+];
 
 export function parseZonedDateAndTime(input, options = {rules: [], reject: [], preferTime: false, defaultDate: null}) {
   const timeZone = resolveTimeZone(options);
@@ -329,107 +490,7 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     throw missingTimeZoneError(input);
   }
 
-  const parseRules = [
-    {
-      regex: /^c$/i,
-      parse: () => {
-        return nowZoned(timeZone);
-      }
-    },
-    {
-      // Full date, a T or space, a time, then a zone introduced by a space or
-      // "@" separator, for example "2000-01-01 00:00:00 @ America/Chicago".
-      // Must run before the ISO rule below: Temporal.Instant.from throws on
-      // trailing text and brackets, and that throw falls back to
-      // systemParseDate, which drops the zone. A zone name we cannot resolve
-      // returns null.
-      regex: new RegExp(`^(\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2})?(?:\\.\\d+)?)\\s+(?:@\\s+)?(${zoneNameSource})$`, 'i'),
-      parse: (matches) => {
-        const zoneName = matches[2];
-        const ianaTimeZone = resolveZoneName(zoneName);
-        if (!ianaTimeZone) {
-          return null;
-        }
-        try {
-          return Temporal.ZonedDateTime.from(`${matches[1]}[${ianaTimeZone}]`, {
-            disambiguation: abbreviationDisambiguation(zoneName)
-          });
-        } catch {
-          return null;
-        }
-      }
-    },
-    {
-      // Must run before the ISO rule below: Temporal.Instant.from throws on bracket
-      // annotations, and that throw falls back to systemParseDate which drops the zone.
-      regex: /\[.+]$/,
-      parse: (matches, input) => {
-        try {
-          return Temporal.ZonedDateTime.from(input);
-        } catch {
-          return null;
-        }
-      }
-    },
-    {
-      regex: /^\d{4}-\d{2}-\d{2}T.+$/,
-      parse: (matches, input) => {
-        let instant;
-        let plainDateTime;
-        try {
-          instant = Temporal.Instant.from(input);
-        } catch {
-          // Instant.from failed: the string names no offset, or is malformed.
-          try {
-            plainDateTime = Temporal.PlainDateTime.from(input);
-          } catch {
-            return null;
-          }
-        }
-        if (instant) {
-          // A bad timeZone option throws here on purpose: the input named an
-          // offset, so a zone the caller cannot resolve is a caller error.
-          return instant.toZonedDateTimeISO(timeZone);
-        }
-        // Zoneless ISO: interpret in timeZone, never in the machine zone.
-        return plainDateTime.toZonedDateTime(timeZone);
-      }
-    },
-    {
-      regex: /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)\s*(Z|[+-]\d{2}(?::?\d{2})?)$/i,
-      parse: (matches) => {
-        const offset = matches[3].toUpperCase() === 'Z' ? '+00:00' : normalizeOffset(matches[3]);
-        let instant;
-        try {
-          instant = Temporal.Instant.from(`${matches[1]}T${matches[2]}${offset}`);
-        } catch {
-          return null;
-        }
-        // A bad timeZone option throws here on purpose: the input named an
-        // offset, so a zone the caller cannot resolve is a caller error.
-        return instant.toZonedDateTimeISO(timeZone);
-      }
-    },
-    {
-      // Date.parse accepts offsets such as GMT+0 that the offset rule does
-      // not. The regex claims only shapes it can fully own: a full date, a
-      // time, and a trailing offset. Anything else must not match so it can
-      // fall through to the space split below.
-      regex: new RegExp(`^\\d{4}-\\d{2}-\\d{2}.*\\s${offsetAfterTimeSource}$`, 'i'),
-      parse: (matches, input) => {
-        return systemParseDate(input, timeZone);
-      }
-    },
-    {
-      // Date.prototype.toString() is one full value, and Date parses it.
-      regex: dateToStringPattern,
-      parse: (matches, input) => {
-        return systemParseDate(input, timeZone);
-      }
-    }
-  ];
-
-  const {matched, value: ruleResult} = testForMatches(input, options.rules, parseRules, options.reject);
+  const {matched, value: ruleResult} = testForMatches(input, options.rules, dateAndTimeRules, options.reject, noRejectRules, {timeZone});
   if (matched) {
     // A rule claimed the input, so its result is final: a value, or null when
     // the input could not be parsed. Falling through could drop a zone.
@@ -530,6 +591,133 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
   return parsedDate;
 }
 
+// Parse rules for parseZonedDate, run in order. Each takes
+// (matches, input, context) where context holds the resolved timeZone.
+const dateRules = [
+  {
+    regex: /^c$/i,
+    parse: (matches, input, context) => {
+      return startOfDay(nowZoned(context.timeZone));
+    }
+  },
+  {
+    regex: /^t$/i,
+    parse: (matches, input, context) => {
+      return startOfDay(nowZoned(context.timeZone).add({days: 1}));
+    }
+  },
+  {
+    regex: /^y$/i,
+    parse: (matches, input, context) => {
+      return startOfDay(nowZoned(context.timeZone).subtract({days: 1}));
+    }
+  },
+  {
+    regex: /^f$/i,
+    parse: (matches, input, context) => {
+      return startOfDay(nowZoned(context.timeZone).with({day: 1}));
+    }
+  },
+  {
+    regex: /^l$/i,
+    parse: (matches, input, context) => {
+      const now = nowZoned(context.timeZone);
+      return startOfDay(now.with({day: now.daysInMonth}));
+    }
+  },
+  {
+    regex: /^\+(\d+)/, // +#
+    parse: (matches, input, context) => {
+      return startOfDay(nowZoned(context.timeZone).add({days: parseInt(matches[1], 10)}));
+    }
+  },
+  {
+    regex: /^-(\d+)/, // -#
+    parse: (matches, input, context) => {
+      return startOfDay(nowZoned(context.timeZone).subtract({days: parseInt(matches[1], 10)}));
+    }
+  },
+  {
+    regex: /^(\d{1,2})$/, // DD
+    parse: (matches, input, context) => {
+      const now = nowZoned(context.timeZone);
+      const parsedDay = parseInt(matches[1], 10);
+      const clampedDay = limitDayToLastOfMonth(now.year, now.month, parsedDay);
+      return startOfDay(now.with({day: clampedDay}));
+    }
+  },
+  {
+    regex: /^(\d{1,2})[\/\\\-.,;](\d{1,2})?$/, // MM/ or MM/DD
+    parse: (matches, input, context) => {
+      const now = nowZoned(context.timeZone);
+      const parsedMonth = parseInt(matches[1], 10);
+      const parsedDay = parseInt(matches[2] || 1, 10);
+      const clampedDay = limitDayToLastOfMonth(now.year, parsedMonth, parsedDay);
+      return startOfDay(now.with({month: parsedMonth, day: clampedDay}));
+    }
+  },
+  {
+    regex: /^(\d{1,2})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{2,4})?$/, // MM/DD/ or MM/DD/YYYY or MM/DD/YY
+    parse: (matches, input, context) => {
+      let year = matches[3];
+      if (year?.length === 2) {
+        year = calculateFullYear(year);
+      }
+
+      const now = nowZoned(context.timeZone);
+      const resolvedYear = year ? parseInt(year, 10) : now.year;
+      const parsedMonth = parseInt(matches[1], 10);
+      const parsedDay = parseInt(matches[2], 10);
+      const clampedDay = limitDayToLastOfMonth(resolvedYear, parsedMonth, parsedDay);
+      return startOfDay(now.with({year: resolvedYear, month: parsedMonth, day: clampedDay}));
+    }
+  },
+  {
+    regex: /^(\d{4})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{1,2})$/, // YYYY-MM-DD
+    parse: (matches, input, context) => {
+      const parsedYear = parseInt(matches[1], 10);
+      const parsedMonth = parseInt(matches[2], 10);
+      const parsedDay = parseInt(matches[3], 10);
+      const clampedDay = limitDayToLastOfMonth(parsedYear, parsedMonth, parsedDay);
+      return Temporal.PlainDate.from({year: parsedYear, month: parsedMonth, day: clampedDay})
+        .toZonedDateTime(context.timeZone);
+    }
+  },
+  {
+    regex: /^(\d{8})$/,
+    parse: (matches, input, context) => {
+      // YYYYMMDD
+      let year = parseInt(input.substring(0, 4), 10);
+      let month = parseInt(input.substring(4, 6), 10);
+      let day = parseInt(input.substring(6, 8), 10);
+
+      // MMDDYYYY
+      if (month > 12 || day > 31) {
+        year = parseInt(input.substring(4, 8), 10);
+        month = parseInt(input.substring(0, 2), 10);
+        day = parseInt(input.substring(2, 4), 10);
+      }
+
+      // DDMMYYYY
+      if (month > 12 || day > 31) {
+        year = parseInt(input.substring(4, 8), 10);
+        month = parseInt(input.substring(2, 4), 10);
+        day = parseInt(input.substring(0, 2), 10);
+      }
+
+      const clampedDay = limitDayToLastOfMonth(year, month, day);
+      return Temporal.PlainDate.from({year, month, day: clampedDay})
+        .toZonedDateTime(context.timeZone);
+    }
+  },
+  {
+    regex: /.*/,
+    parse: (matches, input, context) => {
+      return systemParseDate(input, context.timeZone);
+    }
+  }
+];
+
 export function parseZonedDate(input, options = {rules: [], reject: []}) {
   const timeZone = resolveTimeZone(options);
 
@@ -551,137 +739,151 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
 
   input = input.toString().trim();
 
-  const parseRules = [
-    {
-      regex: /^c$/i,
-      parse: () => {
-        return startOfDay(nowZoned(timeZone));
-      }
-    },
-    {
-      regex: /^t$/i,
-      parse: () => {
-        return startOfDay(nowZoned(timeZone).add({days: 1}));
-      }
-    },
-    {
-      regex: /^y$/i,
-      parse: () => {
-        return startOfDay(nowZoned(timeZone).subtract({days: 1}));
-      }
-    },
-    {
-      regex: /^f$/i,
-      parse: () => {
-        return startOfDay(nowZoned(timeZone).with({day: 1}));
-      }
-    },
-    {
-      regex: /^l$/i,
-      parse: () => {
-        const now = nowZoned(timeZone);
-        return startOfDay(now.with({day: now.daysInMonth}));
-      }
-    },
-    {
-      regex: /^\+(\d+)/, // +#
-      parse: (matches) => {
-        return startOfDay(nowZoned(timeZone).add({days: parseInt(matches[1], 10)}));
-      }
-    },
-    {
-      regex: /^-(\d+)/, // -#
-      parse: (matches) => {
-        return startOfDay(nowZoned(timeZone).subtract({days: parseInt(matches[1], 10)}));
-      }
-    },
-    {
-      regex: /^(\d{1,2})$/, // DD
-      parse: (matches) => {
-        const now = nowZoned(timeZone);
-        const parsedDay = parseInt(matches[1], 10);
-        const clampedDay = limitDayToLastOfMonth(now.year, now.month, parsedDay);
-        return startOfDay(now.with({day: clampedDay}));
-      }
-    },
-    {
-      regex: /^(\d{1,2})[\/\\\-.,;](\d{1,2})?$/, // MM/ or MM/DD
-      parse: (matches) => {
-        const now = nowZoned(timeZone);
-        const parsedMonth = parseInt(matches[1], 10);
-        const parsedDay = parseInt(matches[2] || 1, 10);
-        const clampedDay = limitDayToLastOfMonth(now.year, parsedMonth, parsedDay);
-        return startOfDay(now.with({month: parsedMonth, day: clampedDay}));
-      }
-    },
-    {
-      regex: /^(\d{1,2})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{2,4})?$/, // MM/DD/ or MM/DD/YYYY or MM/DD/YY
-      parse: (matches) => {
-        let year = matches[3];
-        if (year?.length === 2) {
-          year = calculateFullYear(year);
-        }
-
-        const now = nowZoned(timeZone);
-        const resolvedYear = year ? parseInt(year, 10) : now.year;
-        const parsedMonth = parseInt(matches[1], 10);
-        const parsedDay = parseInt(matches[2], 10);
-        const clampedDay = limitDayToLastOfMonth(resolvedYear, parsedMonth, parsedDay);
-        return startOfDay(now.with({year: resolvedYear, month: parsedMonth, day: clampedDay}));
-      }
-    },
-    {
-      regex: /^(\d{4})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{1,2})$/, // YYYY-MM-DD
-      parse: (matches) => {
-        const parsedYear = parseInt(matches[1], 10);
-        const parsedMonth = parseInt(matches[2], 10);
-        const parsedDay = parseInt(matches[3], 10);
-        const clampedDay = limitDayToLastOfMonth(parsedYear, parsedMonth, parsedDay);
-        return Temporal.PlainDate.from({year: parsedYear, month: parsedMonth, day: clampedDay})
-          .toZonedDateTime(timeZone);
-      }
-    },
-    {
-      regex: /^(\d{8})$/,
-      parse: (matches, input) => {
-        // YYYYMMDD
-        let year = parseInt(input.substring(0, 4), 10);
-        let month = parseInt(input.substring(4, 6), 10);
-        let day = parseInt(input.substring(6, 8), 10);
-
-        // MMDDYYYY
-        if (month > 12 || day > 31) {
-          year = parseInt(input.substring(4, 8), 10);
-          month = parseInt(input.substring(0, 2), 10);
-          day = parseInt(input.substring(2, 4), 10);
-        }
-
-        // DDMMYYYY
-        if (month > 12 || day > 31) {
-          year = parseInt(input.substring(4, 8), 10);
-          month = parseInt(input.substring(2, 4), 10);
-          day = parseInt(input.substring(0, 2), 10);
-        }
-
-        const clampedDay = limitDayToLastOfMonth(year, month, day);
-        return Temporal.PlainDate.from({year, month, day: clampedDay})
-          .toZonedDateTime(timeZone);
-      }
-    },
-    {
-      regex: /.*/,
-      parse: (matches, input) => {
-        return systemParseDate(input, timeZone);
-      }
-    }
-  ];
-
-  const {value: result} = testForMatches(input, options.rules, parseRules, options.reject);
+  const {value: result} = testForMatches(input, options.rules, dateRules, options.reject, noRejectRules, {timeZone});
   if (isDate(result)) {
     return dateToZonedDateTime(result, timeZone);
   }
   return result;
 }
+
+// Reject rules for parseZonedTime: a value shaped like a full date belongs to
+// the date parser, not the time parser.
+const timeRejectRules = [
+  {regex: /^(\d+)[\/\\\-](\d+)[\/\\\-](\d{2,})$/}
+];
+
+// Parse rules for parseZonedTime, run in order. Each takes
+// (matches, input, context) where context holds the resolved timeZone and the
+// requireTimeZone option.
+const timeRules = [
+  {
+    regex: /^c$/i,
+    parse: (matches, input, context) => {
+      if (context.requireTimeZone) {
+        throw missingTimeZoneError(input);
+      }
+      return nowZoned(context.timeZone);
+    }
+  },
+  {
+    regex: /^-(\d+)/, // -#
+    parse: (matches, input, context) => {
+      if (context.requireTimeZone) {
+        throw missingTimeZoneError(input);
+      }
+      const now = nowZoned(context.timeZone);
+      return now.subtract({minutes: parseInt(matches[1], 10)})
+        .with({second: 0, millisecond: 0, microsecond: 0, nanosecond: 0});
+    }
+  },
+  {
+    regex: /^\+(\d+)/, // +#
+    parse: (matches, input, context) => {
+      if (context.requireTimeZone) {
+        throw missingTimeZoneError(input);
+      }
+      const now = nowZoned(context.timeZone);
+      return now.add({minutes: parseInt(matches[1], 10)})
+        .with({second: 0, millisecond: 0, microsecond: 0, nanosecond: 0});
+    }
+  },
+  {
+    regex: /^(\d{1,4})\s*([ap]m?)?$/i,
+    parse: (matches, input, context) => {
+      if (context.requireTimeZone) {
+        throw missingTimeZoneError(input);
+      }
+      const numbers = matches[1];
+      const meridiem = matches[2];
+      let hour;
+      let minutes = 0;
+      switch (numbers.length) {
+        case 1:
+        case 2:
+          hour = numbers;
+          break;
+        case 3:
+          hour = numbers.substring(0, 1);
+          minutes = numbers.substring(1);
+          break;
+        case 4:
+          hour = numbers.substring(0, 2);
+          minutes = numbers.substring(2)
+      }
+
+      hour = adjustForMeridiem(hour, meridiem);
+
+      return startOfDay(nowZoned(context.timeZone)).with({
+        hour: parseInt(hour, 10),
+        minute: parseInt(minutes, 10),
+        second: 0,
+        millisecond: 0,
+        microsecond: 0,
+        nanosecond: 0
+      });
+    }
+  },
+  {
+    regex: /^(\d{2}):(\d{2}):(\d{2})([.]\d{1,3})?([-+]\d{1,4})$/, // ISO 8601 Time Part
+    parse: (matches, input, context) => {
+      const today = Temporal.Now.plainDateISO().toString();
+      let offset = matches[5];
+      if (offset.length === 3) {
+        offset += ':00';
+      } else if (offset.length === 5) {
+        offset = offset.substring(0, 3) + ':' + offset.substring(3);
+      }
+      // A numeric offset names an absolute moment: keep the instant and
+      // express it in timeZone, like every other offset-bearing input.
+      const instant = Temporal.Instant.from(`${today}T${matches[1]}:${matches[2]}:${matches[3]}${matches[4] || ''}${offset}`);
+      return instant.toZonedDateTimeISO(context.timeZone);
+    }
+  },
+  {
+    regex: timeWithZoneNamePattern,
+    parse: (matches, input, context) => {
+      let hours = matches[1];
+      const minutes = parseInt(matches[2] || 0, 10);
+      const seconds = parseInt(matches[3] || 0, 10);
+      const milliseconds = parseInt(matches[4] || 0, 10);
+      const meridiem = matches[5];
+      const zoneToken = matches[6];
+
+      hours = adjustForMeridiem(hours, meridiem);
+
+      let zone = context.timeZone;
+      if (zoneToken) {
+        zone = resolveZoneName(zoneToken);
+        if (!zone) {
+          // An unknown zone token must fail, not drop the zone.
+          return null;
+        }
+      } else if (context.requireTimeZone) {
+        throw missingTimeZoneError(input);
+      }
+
+      let dayStart;
+      try {
+        dayStart = startOfDay(nowZoned(zone));
+      } catch (error) {
+        if (!zoneToken) {
+          // The zone came from the timeZone option: a caller error throws.
+          throw error;
+        }
+        // The zone came from the input and does not exist.
+        return null;
+      }
+      return dayStart.with({
+        hour: parseInt(hours, 10),
+        minute: minutes,
+        second: seconds,
+        millisecond: milliseconds,
+        microsecond: 0,
+        nanosecond: 0
+      });
+    }
+  }
+];
 
 export function parseZonedTime(input, options = {rules: [], reject: []}) {
   const timeZone = resolveTimeZone(options);
@@ -705,141 +907,7 @@ export function parseZonedTime(input, options = {rules: [], reject: []}) {
 
   input = input.toString().trim();
 
-  const rejectRules = [
-    {regex: /^(\d+)[\/\\\-](\d+)[\/\\\-](\d{2,})$/}
-  ];
-
-  const parseRules = [
-    {
-      regex: /^c$/i,
-      parse: () => {
-        if (requireTimeZone) {
-          throw missingTimeZoneError(input);
-        }
-        return nowZoned(timeZone);
-      }
-    },
-    {
-      regex: /^-(\d+)/, // -#
-      parse: (matches) => {
-        if (requireTimeZone) {
-          throw missingTimeZoneError(input);
-        }
-        const now = nowZoned(timeZone);
-        return now.subtract({minutes: parseInt(matches[1], 10)})
-          .with({second: 0, millisecond: 0, microsecond: 0, nanosecond: 0});
-      }
-    },
-    {
-      regex: /^\+(\d+)/, // +#
-      parse: (matches) => {
-        if (requireTimeZone) {
-          throw missingTimeZoneError(input);
-        }
-        const now = nowZoned(timeZone);
-        return now.add({minutes: parseInt(matches[1], 10)})
-          .with({second: 0, millisecond: 0, microsecond: 0, nanosecond: 0});
-      }
-    },
-    {
-      regex: /^(\d{1,4})\s*([ap]m?)?$/i,
-      parse: (matches) => {
-        if (requireTimeZone) {
-          throw missingTimeZoneError(input);
-        }
-        const numbers = matches[1];
-        const meridiem = matches[2];
-        let hour;
-        let minutes = 0;
-        switch (numbers.length) {
-          case 1:
-          case 2:
-            hour = numbers;
-            break;
-          case 3:
-            hour = numbers.substring(0, 1);
-            minutes = numbers.substring(1);
-            break;
-          case 4:
-            hour = numbers.substring(0, 2);
-            minutes = numbers.substring(2)
-        }
-
-        hour = adjustForMeridiem(hour, meridiem);
-
-        return startOfDay(nowZoned(timeZone)).with({
-          hour: parseInt(hour, 10),
-          minute: parseInt(minutes, 10),
-          second: 0,
-          millisecond: 0,
-          microsecond: 0,
-          nanosecond: 0
-        });
-      }
-    },
-    {
-      regex: /^(\d{2}):(\d{2}):(\d{2})([.]\d{1,3})?([-+]\d{1,4})$/, // ISO 8601 Time Part
-      parse: (matches) => {
-        const today = Temporal.Now.plainDateISO().toString();
-        let offset = matches[5];
-        if (offset.length === 3) {
-          offset += ':00';
-        } else if (offset.length === 5) {
-          offset = offset.substring(0, 3) + ':' + offset.substring(3);
-        }
-        // A numeric offset names an absolute moment: keep the instant and
-        // express it in timeZone, like every other offset-bearing input.
-        const instant = Temporal.Instant.from(`${today}T${matches[1]}:${matches[2]}:${matches[3]}${matches[4] || ''}${offset}`);
-        return instant.toZonedDateTimeISO(timeZone);
-      }
-    },
-    {
-      regex: new RegExp(`^(\\d{1,2})[:.,;\\-]?(\\d{1,2})?[:.,;\\-]?(\\d{1,2})?[:.,;\\-]?(\\d{1,3})?[:.,;\\-]?\\s*([ap]m?(?=\\s|$))?(?:\\s+(${zoneNameSource}))?$`, 'i'),
-      parse: (matches) => {
-        let hours = matches[1];
-        const minutes = parseInt(matches[2] || 0, 10);
-        const seconds = parseInt(matches[3] || 0, 10);
-        const milliseconds = parseInt(matches[4] || 0, 10);
-        const meridiem = matches[5];
-        const zoneToken = matches[6];
-
-        hours = adjustForMeridiem(hours, meridiem);
-
-        let zone = timeZone;
-        if (zoneToken) {
-          zone = resolveZoneName(zoneToken);
-          if (!zone) {
-            // An unknown zone token must fail, not drop the zone.
-            return null;
-          }
-        } else if (requireTimeZone) {
-          throw missingTimeZoneError(input);
-        }
-
-        let dayStart;
-        try {
-          dayStart = startOfDay(nowZoned(zone));
-        } catch (error) {
-          if (!zoneToken) {
-            // The zone came from the timeZone option: a caller error throws.
-            throw error;
-          }
-          // The zone came from the input and does not exist.
-          return null;
-        }
-        return dayStart.with({
-          hour: parseInt(hours, 10),
-          minute: minutes,
-          second: seconds,
-          millisecond: milliseconds,
-          microsecond: 0,
-          nanosecond: 0
-        });
-      }
-    }
-  ];
-
-  const {value: result} = testForMatches(input, options.rules, parseRules, options.reject, rejectRules);
+  const {value: result} = testForMatches(input, options.rules, timeRules, options.reject, timeRejectRules, {timeZone, requireTimeZone});
   if (isDate(result)) {
     return dateToZonedDateTime(result, timeZone);
   }
