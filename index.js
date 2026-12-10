@@ -4,8 +4,23 @@ if (!Temporal) {
   throw new Error('Temporal is not defined. Please install @js-temporal/polyfill to globalThis.Temporal or use a runtime that supports Temporal.');
 }
 
+// Temporal.Now.timeZoneId() rebuilds an Intl.DateTimeFormat on every call in
+// the polyfill (~15 us). Cache it, and re-resolve when Node's TZ environment
+// variable changes so a zone change is honored (tests, long-running workers).
+let cachedSystemTimeZone;
+let cachedSystemTimeZoneTZ;
+
+function systemTimeZone() {
+  const environmentTimeZone = typeof process === 'undefined' ? undefined : process.env.TZ;
+  if (cachedSystemTimeZone === undefined || environmentTimeZone !== cachedSystemTimeZoneTZ) {
+    cachedSystemTimeZone = Temporal.Now.timeZoneId();
+    cachedSystemTimeZoneTZ = environmentTimeZone;
+  }
+  return cachedSystemTimeZone;
+}
+
 function resolveTimeZone(options) {
-  return options?.timeZone || Temporal.Now.timeZoneId();
+  return options?.timeZone || systemTimeZone();
 }
 
 function normalizeOffset(offset) {
@@ -192,6 +207,22 @@ function limitDayToLastOfMonth(year, month, day) {
 
 function nowZoned(timeZone) {
   return Temporal.Now.zonedDateTimeISO(timeZone);
+}
+
+// A ZonedDateTime reports its zone id in the form Temporal normalizes it to
+// (identifier case, offset spelling), so an option such as "europe/london" or
+// "+0500" needs the same normalization before it can be compared with a parsed
+// time's zone id. Resolve each distinct id once. An invalid id throws, as it
+// did when the comparison built a ZonedDateTime on every parse.
+const canonicalTimeZoneIds = new Map();
+
+function canonicalTimeZoneId(timeZone) {
+  let canonicalId = canonicalTimeZoneIds.get(timeZone);
+  if (!canonicalId) {
+    canonicalId = nowZoned(timeZone).timeZoneId;
+    canonicalTimeZoneIds.set(timeZone, canonicalId);
+  }
+  return canonicalId;
 }
 
 function missingTimeZoneError(input) {
@@ -404,8 +435,13 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     timePart = null;
   }
 
+  // Child parses reuse the resolved zone, so they never resolve it again (or
+  // resolve a different one if the system zone changes mid-parse). Inputs that
+  // returned above never need this copy.
+  const childOptions = options?.timeZone ? options : {...options, timeZone};
+
   if (options.preferTime && !isLikelyDateFormat(input)) {
-    const likelyTime = parseZonedTime(input, options);
+    const likelyTime = parseZonedTime(input, childOptions);
     if (isZonedDateTime(likelyTime)) {
       if (options.defaultDate) {
         datePart = options.defaultDate;
@@ -416,9 +452,9 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     }
   }
 
-  let parsedDate = datePart !== null ? parseZonedDate(datePart, options) : null;
+  let parsedDate = datePart !== null ? parseZonedDate(datePart, childOptions) : null;
   if (!parsedDate && !isZonedDateTime(timePart)) {
-    const likelyTime = parseZonedTime(input, options);
+    const likelyTime = parseZonedTime(input, childOptions);
     if (isZonedDateTime(likelyTime)) {
       parsedDate = startOfDay(nowZoned(likelyTime.timeZoneId));
       timePart = likelyTime;
@@ -431,7 +467,7 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     parsedDate = startOfDay(nowZoned(timePart.timeZoneId));
   }
 
-  const parsedTime = isZonedDateTime(timePart) ? timePart : parseZonedTime(timePart, options);
+  const parsedTime = isZonedDateTime(timePart) ? timePart : parseZonedTime(timePart, childOptions);
   if (hasTimePart && !isLikelyISOFormat(input) && !isZonedDateTime(parsedTime)) {
     // The input carried a time part that no rule could parse, so the parse
     // failed. Returning the date alone would silently drop the time.
@@ -444,7 +480,7 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     // and a known abbreviation picks its side of a repeated hour. Otherwise
     // the result stays in the date's zone, which matters when defaultDate is
     // a ZonedDateTime in another zone.
-    const timeNamedZone = parsedTime.timeZoneId !== nowZoned(timeZone).timeZoneId;
+    const timeNamedZone = parsedTime.timeZoneId !== canonicalTimeZoneId(timeZone);
     const combined = Temporal.ZonedDateTime.from({
       year: parsedDate.year,
       month: parsedDate.month,
