@@ -1631,3 +1631,144 @@ test('zoned datetime: requireTimeZone agrees with the parse rules', t => {
     t.is(error.message, `Date/time missing time zone: ${input}`, input);
   }
 });
+// --- Date-only input skips the synthetic midnight time part ---
+// parseZonedDate already returns the start of the day, so parseZonedDateAndTime
+// no longer parses an invented '00:00:00' time and rebuilds the value. These
+// tests pin the results a real or invented time part could change.
+
+test('zoned date only: date formats return midnight in timeZone', t => {
+  const timeZone = 'America/Chicago';
+  const expected = Temporal.ZonedDateTime.from(`2026-04-10T00:00:00[${timeZone}]`);
+  for (const input of ['2026-04-10', '04/10/2026', '4/10/26', '20260410', '2026/04/10', '2026.04.10']) {
+    const result = parseZonedDateAndTime(input, {timeZone});
+    t.true(result instanceof Temporal.ZonedDateTime, input);
+    t.is(result.epochMilliseconds, expected.epochMilliseconds, input);
+    t.is(result.hour, 0, input);
+    t.is(result.minute, 0, input);
+    t.is(result.second, 0, input);
+    t.is(result.millisecond, 0, input);
+  }
+});
+
+test('zoned date only: relative dates return the start of the day', t => {
+  const timeZone = 'America/Chicago';
+  const today = Temporal.Now.zonedDateTimeISO(timeZone);
+  const cases = [
+    ['t', today.add({days: 1})],
+    ['y', today.subtract({days: 1})],
+    ['f', today.with({day: 1})],
+    ['l', today.with({day: today.daysInMonth})],
+    ['+5', today.add({days: 5})],
+    ['-3', today.subtract({days: 3})],
+    ['10', today.with({day: 10})]
+  ];
+  for (const [input, day] of cases) {
+    t.is(parseZonedDateAndTime(input, {timeZone}).epochMilliseconds, day.startOfDay().epochMilliseconds, input);
+  }
+});
+
+test('zoned date only: resultTimeZone projects the midnight instant', t => {
+  const timeZone = 'America/Denver';
+  const local = Temporal.ZonedDateTime.from(`2026-04-10T00:00:00[${timeZone}]`);
+  const result = parseZonedDateAndTime('2026-04-10', {timeZone, resultTimeZone: 'Asia/Tokyo'});
+  t.is(result.timeZoneId, 'Asia/Tokyo');
+  t.is(result.epochMilliseconds, local.epochMilliseconds);
+  t.is(result.toString(), '2026-04-10T15:00:00+09:00[Asia/Tokyo]');
+});
+
+test('zoned date only: a daylight transition that skips midnight keeps the day start', t => {
+  // These zones jump from 00:00 to 01:00, so the day starts at 01:00.
+  const cases = [
+    ['2018-11-04', 'America/Sao_Paulo'],
+    ['2023-03-12', 'America/Havana'],
+    ['2023-03-26', 'Asia/Beirut'],
+    ['2022-09-11', 'America/Santiago']
+  ];
+  for (const [input, timeZone] of cases) {
+    const firstInstant = Temporal.PlainDate.from(input).toZonedDateTime(timeZone);
+    const result = parseZonedDateAndTime(input, {timeZone});
+    t.is(result.epochMilliseconds, firstInstant.epochMilliseconds, input);
+    t.is(result.hour, 1, input);
+  }
+});
+
+test('zoned date only: a repeated midnight keeps the earlier occurrence', t => {
+  // Havana falls back from 01:00 to 00:00, so midnight occurs twice.
+  const timeZone = 'America/Havana';
+  const firstInstant = Temporal.PlainDate.from('2023-11-05').toZonedDateTime(timeZone);
+  const result = parseZonedDateAndTime('2023-11-05', {timeZone});
+  t.is(result.epochMilliseconds, firstInstant.epochMilliseconds);
+  t.is(result.hour, 0);
+  t.is(result.offset, '-04:00');
+});
+
+test('zoned date only: a system-parsed partial date still has its time zeroed', t => {
+  // Date parses "2026" and "2026-04" as UTC, so the zone converts them to the
+  // previous day at a non-midnight time. The recombination with a time part
+  // still zeroes that time of day instead of letting the UTC clock through.
+  const timeZone = 'America/Chicago';
+  const yearOnly = parseZonedDateAndTime('2026', {timeZone});
+  t.is(yearOnly.toString(), '2025-12-31T00:00:00-06:00[America/Chicago]');
+  const monthOnly = parseZonedDateAndTime('2026-04', {timeZone});
+  t.is(monthOnly.toString(), '2026-03-31T00:00:00-05:00[America/Chicago]');
+});
+
+test('zoned date only: a rule for the internal midnight string is not consulted', t => {
+  // The user typed a date, so '00:00:00' never came from the input: it is the
+  // placeholder the parser used to feed itself. A rule or reject rule written
+  // for it belongs to a time parse that no longer runs.
+  const timeZone = 'America/Chicago';
+  const midnight = Temporal.ZonedDateTime.from(`2026-04-10T00:00:00[${timeZone}]`).epochMilliseconds;
+  const rules = [{
+    regex: /^00:00:00$/,
+    parse: () => Temporal.ZonedDateTime.from('2025-06-01T09:30:00[America/Denver]')
+  }];
+  t.is(parseZonedDateAndTime('2026-04-10', {timeZone, rules}).epochMilliseconds, midnight);
+  const rejected = parseZonedDateAndTime('2026-04-10', {timeZone, reject: [{regex: /^00:00:00$/}]});
+  t.is(rejected.epochMilliseconds, midnight);
+});
+
+test('zoned datetime: a user rule keeps the time of day it returns', t => {
+  const covered = Temporal.ZonedDateTime.from('2025-06-01T12:00:00[America/Denver]');
+  const rules = [{regex: /^noon-ish$/, parse: () => covered}];
+  const result = parseZonedDateAndTime('noon-ish', {timeZone: 'America/Chicago', rules});
+  t.is(result.epochMilliseconds, covered.epochMilliseconds);
+  t.is(result.hour, 12);
+});
+
+test('zoned datetime: time-only input keeps its time with and without preferTime', t => {
+  const timeZone = 'America/Chicago';
+  const today = Temporal.Now.zonedDateTimeISO(timeZone).toPlainDate().toString();
+  const cases = [
+    ['14:30', 14, 30],
+    ['8:00', 8, 0],
+    ['3pm', 15, 0],
+    ['3 pm', 15, 0],
+    ['3am', 3, 0],
+    ['08:36:50.900', 8, 36]
+  ];
+  for (const [input, hour, minute] of cases) {
+    for (const preferTime of [false, true]) {
+      const label = `${input} preferTime=${preferTime}`;
+      const result = parseZonedDateAndTime(input, {timeZone, preferTime});
+      t.is(result.toPlainDate().toString(), today, label);
+      t.is(result.hour, hour, label);
+      t.is(result.minute, minute, label);
+    }
+  }
+});
+
+test('zoned datetime: preferTime with a string defaultDate keeps the time on that date', t => {
+  const result = parseZonedDateAndTime('14:30', {timeZone: 'America/Chicago', preferTime: true, defaultDate: '1988-04-26'});
+  t.is(result.toString(), '1988-04-26T14:30:00-05:00[America/Chicago]');
+  const dateOnly = parseZonedDateAndTime('2026-04-10', {timeZone: 'America/Chicago', preferTime: true, defaultDate: '1988-04-26'});
+  t.is(dateOnly.toString(), '2026-04-10T00:00:00-05:00[America/Chicago]');
+});
+
+test('date only: legacy parseDateAndTime matches the zoned midnight instant', t => {
+  const options = {timeZone: 'America/Chicago', resultTimeZone: 'UTC'};
+  const zoned = parseZonedDateAndTime('2026-04-10', options);
+  t.is(zoned.toString(), '2026-04-10T05:00:00+00:00[UTC]');
+  t.is(parseDateAndTime('2026-04-10', options).getTime(), zoned.epochMilliseconds);
+  t.is(parseDate('2026-04-10', options).getTime(), zoned.epochMilliseconds);
+});

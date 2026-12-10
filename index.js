@@ -256,6 +256,23 @@ function startOfDay(zonedDateTime) {
   return zonedDateTime.startOfDay();
 }
 
+// True when the wall clock carries no time of day, the shape every date rule in
+// parseZonedDate produces. A day whose midnight a daylight transition skips
+// starts at 01:00 instead, so this returns false for it and the caller runs the
+// recombination, which reproduces that same first instant.
+function isMidnight(zonedDateTime) {
+  // toPlainTime() converts the instant to the zone once. Reading the six
+  // getters separately repeats that conversion for each field, which is costly
+  // under the polyfill.
+  const {hour, minute, second, millisecond, microsecond, nanosecond} = zonedDateTime.toPlainTime();
+  return hour === 0
+    && minute === 0
+    && second === 0
+    && millisecond === 0
+    && microsecond === 0
+    && nanosecond === 0;
+}
+
 // Returns {matched, value}. matched says whether any rule claimed the input;
 // value is the rule's parse result, null when the input was rejected or could
 // not be parsed. Callers use matched to tell a claimed-but-unparseable input
@@ -465,6 +482,17 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
   // time part's zone, which the time rules may have named.
   if (!parsedDate && isZonedDateTime(timePart)) {
     parsedDate = startOfDay(nowZoned(timePart.timeZoneId));
+  }
+
+  // A date-only input already holds its whole result: every date rule returns
+  // the start of the day, so parsing the synthetic '00:00:00' and rebuilding a
+  // ZonedDateTime from it would reproduce the same instant. Skip both. A
+  // time-only input carries no time part either, but then timePart holds the
+  // parsed time, so require the untouched synthetic string. A system Date parse
+  // of a partial date such as "2026" or "2026-04" can leave a time of day,
+  // which the recombination still has to zero out, so require midnight too.
+  if (!hasTimePart && typeof timePart === 'string' && isZonedDateTime(parsedDate) && isMidnight(parsedDate)) {
+    return projectResultTimeZone(parsedDate, resultTimeZone);
   }
 
   const parsedTime = isZonedDateTime(timePart) ? timePart : parseZonedTime(timePart, childOptions);
