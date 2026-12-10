@@ -80,8 +80,8 @@ const dateToStringPattern = /^[A-Za-z]{3} [A-Za-z]{3} \d{2} \d{4} \d{2}:\d{2}:\d
 // Z (not as the end of a word) or a numeric offset after a time.
 const trailingOffsetPattern = new RegExp(`(?:(?<![A-Za-z])Z|${offsetAfterTimeSource})$`, 'i');
 
-// The parse-rule patterns assembled from the shared pieces above. They are
-// module level so each is compiled once at load rather than on every parse.
+// The parse-rule patterns. They are module level so each is compiled once at
+// load rather than on every parse.
 
 // Full date, a T or space, a time, then a zone name after a space or "@"
 // separator, for example "2000-01-01 00:00:00 @ America/Chicago".
@@ -93,6 +93,11 @@ const fullDateWithTrailingOffsetPattern = new RegExp(`^\\d{4}-\\d{2}-\\d{2}.*\\s
 
 // Shorthand time with an optional trailing zone name: "9:30pm CST".
 const timeWithZoneNamePattern = new RegExp(`^(\\d{1,2})[:.,;\\-]?(\\d{1,2})?[:.,;\\-]?(\\d{1,2})?[:.,;\\-]?(\\d{1,3})?[:.,;\\-]?\\s*([ap]m?(?=\\s|$))?(?:\\s+(${zoneNameSource}))?$`, 'i');
+
+// A four-digit year first, then a one- or two-digit month and day, for example
+// "2026-04-10" or "2026/4/10". The YYYY-MM-DD date rule and the legacy Date
+// wrappers match this one shape.
+const yearFirstDatePattern = /^(\d{4})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{1,2})$/;
 
 function trailingZoneName(input) {
   return input.match(trailingZoneNamePattern)?.[1];
@@ -313,6 +318,25 @@ const noRejectRules = [];
 function anyRuleMatches(rules, input) {
   for (const rule of rules) {
     if (rule.regex.test(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True when any rule's regex matches, with a global regex's lastIndex left as
+// the caller had it. A caller that only peeks at the rules before handing the
+// input to the parse must not change how that parse reads them.
+function anyRuleMatchesKeepingState(rules, input) {
+  if (!rules) {
+    return false;
+  }
+  for (const rule of rules) {
+    const {regex} = rule;
+    const lastIndex = regex.lastIndex;
+    const matched = regex.test(input);
+    regex.lastIndex = lastIndex;
+    if (matched) {
       return true;
     }
   }
@@ -673,7 +697,7 @@ const dateRules = [
     }
   },
   {
-    regex: /^(\d{4})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{1,2})$/, // YYYY-MM-DD
+    regex: yearFirstDatePattern, // YYYY-MM-DD
     parse: (matches, input, context) => {
       const parsedYear = parseInt(matches[1], 10);
       const parsedMonth = parseInt(matches[2], 10);
@@ -916,7 +940,61 @@ export function parseZonedTime(input, options = {rules: [], reject: []}) {
 
 // Legacy Date wrappers — thin conversions over the ZonedDateTime API
 
+// Answers a bare calendar date in the machine zone without building a Temporal
+// value: new Date(year, month - 1, day) is the instant the date rules produce,
+// including a midnight a daylight transition skips (both start the day at 01:00)
+// and one it repeats (both take the earlier occurrence). Returns undefined when
+// the input or the options belong to the full parser, so the caller falls
+// through to it.
+function tryParseSystemZoneDate(input, options) {
+  if (typeof input !== 'string') {
+    return undefined;
+  }
+  const trimmed = input.trim();
+  // An explicit zone, a projected result zone, or a required zone either moves
+  // the result out of the machine zone or rejects a zoneless input.
+  if (options?.timeZone || options?.resultTimeZone || options?.requireTimeZone) {
+    return undefined;
+  }
+  // parseZonedDateAndTime reads a date whose separator is not a dash or a slash,
+  // such as "2026.04.10", as a time when preferTime is set.
+  if (options?.preferTime && !isLikelyDateFormat(trimmed)) {
+    return undefined;
+  }
+  const matches = yearFirstDatePattern.exec(trimmed);
+  if (!matches) {
+    return undefined;
+  }
+  // A caller's reject or parse rule owns the input, so its result and its
+  // signature stay with the full parser.
+  if (anyRuleMatchesKeepingState(options?.reject, trimmed) || anyRuleMatchesKeepingState(options?.rules, trimmed)) {
+    return undefined;
+  }
+  const year = parseInt(matches[1], 10);
+  const month = parseInt(matches[2], 10);
+  const day = parseInt(matches[3], 10);
+  // Throws on a month outside 1-12 exactly as the YYYY-MM-DD rule does.
+  const clampedDay = limitDayToLastOfMonth(year, month, day);
+  if (clampedDay < 1) {
+    // Temporal rejects day zero, while new Date() would roll back a month, so
+    // the parse that rejects it has to own this input.
+    return undefined;
+  }
+  if (year < 100) {
+    // new Date() reads a year below 100 as 19xx.
+    const date = new Date(0);
+    date.setFullYear(year, month - 1, clampedDay);
+    date.setHours(0, 0, 0, 0);
+    return date;
+  }
+  return new Date(year, month - 1, clampedDay);
+}
+
 export function parseDateAndTime(input, options) {
+  const systemZoneDate = tryParseSystemZoneDate(input, options);
+  if (systemZoneDate !== undefined) {
+    return systemZoneDate;
+  }
   const result = parseZonedDateAndTime(input, options);
   if (isZonedDateTime(result)) {
     return zonedDateTimeToDate(result);
@@ -925,6 +1003,10 @@ export function parseDateAndTime(input, options) {
 }
 
 export function parseDate(input, options) {
+  const systemZoneDate = tryParseSystemZoneDate(input, options);
+  if (systemZoneDate !== undefined) {
+    return systemZoneDate;
+  }
   const result = parseZonedDate(input, options);
   if (isZonedDateTime(result)) {
     return zonedDateTimeToDate(result);
