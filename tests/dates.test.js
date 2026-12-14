@@ -1775,3 +1775,100 @@ test('date only: legacy parseDateAndTime matches the zoned midnight instant', t 
   t.is(parseDateAndTime('2026-04-10', options).getTime(), zoned.epochMilliseconds);
   t.is(parseDate('2026-04-10', options).getTime(), zoned.epochMilliseconds);
 });
+
+// --- Space-separated ISO date + 24-hour time direct path ---
+
+test('zoned datetime: space-separated 24-hour ISO date and time parses directly in timeZone', t => {
+  const timeZone = 'America/Chicago';
+  t.is(
+    parseZonedDateAndTime('2026-04-10 12:30', {timeZone}).toString(),
+    '2026-04-10T12:30:00-05:00[America/Chicago]'
+  );
+  t.is(
+    parseZonedDateAndTime('2026-04-10 02:30:15', {timeZone}).toString(),
+    '2026-04-10T02:30:15-05:00[America/Chicago]'
+  );
+  t.is(
+    parseZonedDateAndTime('2026-04-10 08:22:34.028', {timeZone}).toString(),
+    '2026-04-10T08:22:34.028-05:00[America/Chicago]'
+  );
+  t.is(
+    parseZonedDateAndTime('2026-04-10   00:00:00', {timeZone}).toString(),
+    '2026-04-10T00:00:00-05:00[America/Chicago]'
+  );
+  t.is(
+    parseZonedDateAndTime('2026-04-10 12:30:00', {timeZone, resultTimeZone: 'UTC'}).toString(),
+    '2026-04-10T17:30:00+00:00[UTC]'
+  );
+});
+
+test('zoned datetime: space-separated 24-hour path preserves clamping, business hours, and DST rules', t => {
+  const timeZone = 'America/Chicago';
+  // Day clamping matches YYYY-MM-DD date rules.
+  t.is(
+    parseZonedDateAndTime('2026-02-31 12:30:00', {timeZone}).toString(),
+    '2026-02-28T12:30:00-06:00[America/Chicago]'
+  );
+  // Single-digit hour still goes through business-hours adjustment (2 -> 14),
+  // while leading-zero two-digit hour stays 02.
+  t.is(parseZonedDateAndTime('2026-04-10 2:30', {timeZone}).hour, 14);
+  t.is(parseZonedDateAndTime('2026-04-10 02:30', {timeZone}).hour, 2);
+  // Out-of-range hour falls through to the existing constrained behavior.
+  t.is(parseZonedDateAndTime('2026-04-10 25:00', {timeZone}).hour, 23);
+  // DST spring-forward gap shifts forward; fall-back repeated hour picks earlier.
+  t.is(
+    parseZonedDateAndTime('2026-03-08 02:30:00', {timeZone}).toString(),
+    '2026-03-08T03:30:00-05:00[America/Chicago]'
+  );
+  t.is(
+    parseZonedDateAndTime('2026-11-01 01:30:00', {timeZone}).toString(),
+    '2026-11-01T01:30:00-05:00[America/Chicago]'
+  );
+  // Invalid month and day zero still throw RangeError.
+  t.throws(() => parseZonedDateAndTime('2026-13-01 12:30:00', {timeZone}), {instanceOf: RangeError});
+  t.throws(() => parseZonedDateAndTime('2026-04-00 12:30:00', {timeZone}), {instanceOf: RangeError});
+  // requireTimeZone still rejects zoneless space-separated date-times.
+  t.throws(() => parseZonedDateAndTime('2026-04-10 12:30:00', {timeZone, requireTimeZone: true}), {instanceOf: Error});
+});
+
+test('zoned datetime: space-separated 24-hour path still honors part-level user rules and reject rules', t => {
+  const timeZone = 'America/Chicago';
+  // Anchored date-part rule
+  const customDate = parseZonedDateAndTime('2026-04-10 12:30:00', {
+    timeZone,
+    rules: [{
+      regex: /^2026-04-10$/,
+      parse: () => Temporal.ZonedDateTime.from('2020-01-02T00:00:00[America/Chicago]')
+    }]
+  });
+  t.is(customDate.toString(), '2020-01-02T12:30:00-06:00[America/Chicago]');
+
+  // Anchored time-part rule
+  const customTime = parseZonedDateAndTime('2026-04-10 12:30:00', {
+    timeZone,
+    rules: [{
+      regex: /^12:30:00$/,
+      parse: () => Temporal.ZonedDateTime.from('2026-04-10T09:15:00[America/Chicago]')
+    }]
+  });
+  t.is(customTime.toString(), '2026-04-10T09:15:00-05:00[America/Chicago]');
+
+  // Anchored part-level reject rules
+  t.falsy(parseZonedDateAndTime('2026-04-10 12:30:00', {timeZone, reject: [{regex: /^2026-04-10$/}]}));
+  t.falsy(parseZonedDateAndTime('2026-04-10 12:30:00', {timeZone, reject: [{regex: /^12:30:00$/}]}));
+});
+
+test('zoned time and datetime: plain-component parsing keeps invalid input-zone vs option-zone semantics', t => {
+  t.falsy(parseZonedDateAndTime('1/1/2020 08:22:34.028 Not/AZone', {timeZone: 'America/Chicago'}));
+  t.falsy(parseZonedTime('12:00:00 Not/AZone', {timeZone: 'America/Chicago'}));
+  t.throws(() => parseZonedTime('12:00:00', {timeZone: 'Not/AZone'}), {instanceOf: RangeError});
+
+  const nonMatchingRules = [{
+    regex: /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}\.\d{3,}) (CST|PDT)$/,
+    parse: (matches) => new Date(`${matches[1]}T${matches[2]}${matches[3] === 'CST' ? '-06:00' : '-07:00'}`)
+  }];
+  const options = {timeZone: 'America/Chicago', rules: nonMatchingRules};
+  t.is(parseZonedDateAndTime('2026-04-10 12:30:00', options).toString(), '2026-04-10T12:30:00-05:00[America/Chicago]');
+  t.is(parseZonedDateAndTime('4/26/2026 2:30p', options).toString(), '2026-04-26T14:30:00-05:00[America/Chicago]');
+  t.is(parseZonedDateAndTime('1/1/2020 08:22:34.028 CST', options).toString(), '2020-01-01T08:22:34.028-06:00[America/Chicago]');
+});
