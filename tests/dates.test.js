@@ -1872,3 +1872,54 @@ test('zoned time and datetime: plain-component parsing keeps invalid input-zone 
   t.is(parseZonedDateAndTime('4/26/2026 2:30p', options).toString(), '2026-04-26T14:30:00-05:00[America/Chicago]');
   t.is(parseZonedDateAndTime('1/1/2020 08:22:34.028 CST', options).toString(), '2020-01-01T08:22:34.028-06:00[America/Chicago]');
 });
+
+test('user rules: PlainDate returned by a user rule is preserved by parseZonedDate and parseDate', t => {
+  const plainDate = new Temporal.PlainDate(2020, 1, 2);
+  const options = {
+    timeZone: 'America/Chicago',
+    rules: [{
+      regex: /^x$/,
+      parse: () => plainDate
+    }]
+  };
+  t.is(parseZonedDate('x', options), plainDate);
+  t.is(parseDate('x', options), plainDate);
+});
+
+test('user rules: unsupported datePart results throw TypeError when combined in parseZonedDateAndTime', t => {
+  const stringRuleOptions = {
+    timeZone: 'UTC',
+    rules: [{
+      regex: /^2026-04-10$/,
+      parse: () => 'hello'
+    }]
+  };
+  t.throws(() => parseZonedDateAndTime('2026-04-10 12:30', stringRuleOptions), {instanceOf: TypeError});
+
+  const plainDateRuleOptions = {
+    timeZone: 'UTC',
+    rules: [{
+      regex: /^2026-04-10$/,
+      parse: () => new Temporal.PlainDate(2020, 1, 2)
+    }]
+  };
+  t.throws(() => parseZonedDateAndTime('2026-04-10 12:30', plainDateRuleOptions), {instanceOf: TypeError});
+
+  // Top-level date-only rule returning an unsupported value returns null, and a
+  // rule matching only after "3 pm" -> "3pm" normalization also returns null.
+  t.is(parseZonedDateAndTime('2026-04-10', stringRuleOptions), null);
+  t.is(parseZonedDateAndTime('3 pm', {
+    timeZone: 'UTC',
+    rules: [{regex: /^3pm$/, parse: () => 'hello'}]
+  }), null);
+});
+
+test('zoned time and datetime: out-of-range clock fields stay clamped for compatibility', t => {
+  const clampedTime = parseZonedTime('99:99:99', {timeZone: 'UTC'});
+  t.is(clampedTime.hour, 23);
+  t.is(clampedTime.minute, 59);
+  t.is(clampedTime.second, 59);
+
+  const clampedDateTime = parseZonedDateAndTime('2026-04-10 99:99', {timeZone: 'UTC'});
+  t.is(clampedDateTime.toString(), '2026-04-10T23:59:00+00:00[UTC]');
+});

@@ -149,10 +149,6 @@ function isZonedDateTime(input) {
   return input instanceof Temporal.ZonedDateTime;
 }
 
-function isPlainDate(input) {
-  return input instanceof Temporal.PlainDate;
-}
-
 function isPlainDateTime(input) {
   return input instanceof Temporal.PlainDateTime;
 }
@@ -161,12 +157,26 @@ function isInstant(input) {
   return input instanceof Temporal.Instant;
 }
 
-// Private tag for wall-clock time results returned by internal time rules, so
-// parseZonedDateAndTime can combine date + time with a single zone conversion
-// and user rule return values can never collide with internal records.
+// Private tags for plain date and wall-clock time results returned by built-in
+// rules, so parseZonedDateAndTime can combine date + time with a single zone
+// conversion while preserving user-rule return values untouched.
+const plainDateResultTag = Symbol('plainDateResult');
 const plainTimeResultTag = Symbol('plainTimeResult');
 
+function makePlainDateResult(plainDate) {
+  return {
+    [plainDateResultTag]: true,
+    plainDate
+  };
+}
+
+function isPlainDateResult(input) {
+  return Boolean(input && input[plainDateResultTag]);
+}
+
 function makePlainTimeResult(hour, minute, second, millisecond, timeZone, namedZone, disambiguation) {
+  // Clamp out-of-range clock fields to match the default overflow: 'constrain'
+  // behavior of ZonedDateTime.prototype.with() (for example "99:99" -> 23:59).
   return {
     [plainTimeResultTag]: true,
     hour: Math.min(hour, 23),
@@ -183,12 +193,20 @@ function isPlainTimeResult(input) {
   return Boolean(input && input[plainTimeResultTag]);
 }
 
-function isParsedDate(input) {
-  return isPlainDate(input) || isZonedDateTime(input);
-}
-
 function isParsedTime(input) {
   return isPlainTimeResult(input) || isZonedDateTime(input);
+}
+
+function combineDateAndTime(dateFields, timeFields, timeZone, disambiguation) {
+  return new Temporal.PlainDateTime(
+    dateFields.year,
+    dateFields.month,
+    dateFields.day,
+    timeFields.hour,
+    timeFields.minute,
+    timeFields.second,
+    timeFields.millisecond
+  ).toZonedDateTime(timeZone, {disambiguation});
 }
 
 function isTimeStamp(input) {
@@ -568,7 +586,7 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     const likelyTime = parseTimeInternal(input, childOptions);
     if (isParsedTime(likelyTime)) {
       const targetZone = isZonedDateTime(likelyTime) ? likelyTime.timeZoneId : likelyTime.timeZone;
-      parsedDate = todayPlainDate(targetZone);
+      parsedDate = makePlainDateResult(todayPlainDate(targetZone));
       timePart = likelyTime;
     }
   }
@@ -577,22 +595,23 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
   // time part's zone, which the time rules may have named.
   if (!parsedDate && isParsedTime(timePart)) {
     const targetZone = isZonedDateTime(timePart) ? timePart.timeZoneId : timePart.timeZone;
-    parsedDate = todayPlainDate(targetZone);
+    parsedDate = makePlainDateResult(todayPlainDate(targetZone));
   }
 
   // A date-only input carries no time part (and was not parsed as a time-only
-  // input or full ISO timestamp). Built-in date rules return a PlainDate, which
-  // converts directly to the start of the day; a system Date fallback for a
-  // partial date such as "2026" or "2026-04" returns a ZonedDateTime that may
-  // carry a time of day, so normalize it to the start of the day here.
+  // input or full ISO timestamp). Built-in date rules return a tagged PlainDate
+  // result, which converts directly to the start of the day; a system Date
+  // fallback for a partial date such as "2026" or "2026-04" returns a
+  // ZonedDateTime that may carry a time of day, so normalize it to the start
+  // of the day here.
   if (!hasTimePart && !likelyISO && timePart === null) {
-    if (isPlainDate(parsedDate)) {
-      return projectResultTimeZone(zonedStartOfDay(parsedDate, timeZone), resultTimeZone);
+    if (isPlainDateResult(parsedDate)) {
+      return projectResultTimeZone(zonedStartOfDay(parsedDate.plainDate, timeZone), resultTimeZone);
     }
     if (isZonedDateTime(parsedDate)) {
       return projectResultTimeZone(startOfDay(parsedDate), resultTimeZone);
     }
-    return parsedDate;
+    return null;
   }
 
   const parsedTime = isParsedTime(timePart)
@@ -603,13 +622,16 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     // failed. Returning the date alone would silently drop the time.
     return null;
   }
-  if (isParsedDate(parsedDate) && isParsedTime(parsedTime)) {
+  if (parsedDate && isParsedTime(parsedTime)) {
+    if (!isPlainDateResult(parsedDate) && !isZonedDateTime(parsedDate)) {
+      throw new TypeError(`Cannot combine unsupported date value with time: ${parsedDate}`);
+    }
     // A time that named a zone in the input (an abbreviation or IANA id) owns
     // the result's zone and disambiguation. Otherwise the result stays in the
     // date's zone, which matters when defaultDate is a ZonedDateTime in another
     // zone.
-    const dateFields = isPlainDate(parsedDate) ? parsedDate : parsedDate.toPlainDate();
-    const dateZone = isPlainDate(parsedDate) ? timeZone : parsedDate.timeZoneId;
+    const dateFields = isPlainDateResult(parsedDate) ? parsedDate.plainDate : parsedDate.toPlainDate();
+    const dateZone = isPlainDateResult(parsedDate) ? timeZone : parsedDate.timeZoneId;
 
     let timeFields;
     let targetZone;
@@ -625,20 +647,12 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
       disambiguation = typeof timePart === 'string' ? abbreviationDisambiguation(trailingZoneName(timePart)) : 'compatible';
     }
 
-    const combined = new Temporal.PlainDateTime(
-      dateFields.year,
-      dateFields.month,
-      dateFields.day,
-      timeFields.hour,
-      timeFields.minute,
-      timeFields.second,
-      timeFields.millisecond
-    ).toZonedDateTime(targetZone, {disambiguation});
+    const combined = combineDateAndTime(dateFields, timeFields, targetZone, disambiguation);
     return projectResultTimeZone(combined, resultTimeZone);
   }
 
-  if (isPlainDate(parsedDate)) {
-    return projectResultTimeZone(zonedStartOfDay(parsedDate, timeZone), resultTimeZone);
+  if (isPlainDateResult(parsedDate)) {
+    return projectResultTimeZone(zonedStartOfDay(parsedDate.plainDate, timeZone), resultTimeZone);
   }
   if (isZonedDateTime(parsedDate)) {
     return projectResultTimeZone(parsedDate, resultTimeZone);
@@ -647,50 +661,51 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
 }
 
 // Parse rules for parseZonedDate, run in order. Built-in calendar rules return
-// a Temporal.PlainDate so callers can convert to a ZonedDateTime once; the
-// system Date fallback returns a ZonedDateTime (or null).
+// a tagged PlainDate result so callers can convert to a ZonedDateTime once
+// without affecting user-rule return values; the system Date fallback returns
+// a ZonedDateTime (or null).
 const dateRules = [
   {
     regex: /^c$/i,
     parse: (matches, input, context) => {
-      return todayPlainDate(context.timeZone);
+      return makePlainDateResult(todayPlainDate(context.timeZone));
     }
   },
   {
     regex: /^t$/i,
     parse: (matches, input, context) => {
-      return todayPlainDate(context.timeZone).add({days: 1});
+      return makePlainDateResult(todayPlainDate(context.timeZone).add({days: 1}));
     }
   },
   {
     regex: /^y$/i,
     parse: (matches, input, context) => {
-      return todayPlainDate(context.timeZone).subtract({days: 1});
+      return makePlainDateResult(todayPlainDate(context.timeZone).subtract({days: 1}));
     }
   },
   {
     regex: /^f$/i,
     parse: (matches, input, context) => {
-      return todayPlainDate(context.timeZone).with({day: 1});
+      return makePlainDateResult(todayPlainDate(context.timeZone).with({day: 1}));
     }
   },
   {
     regex: /^l$/i,
     parse: (matches, input, context) => {
       const today = todayPlainDate(context.timeZone);
-      return today.with({day: today.daysInMonth});
+      return makePlainDateResult(today.with({day: today.daysInMonth}));
     }
   },
   {
     regex: /^\+(\d+)/, // +#
     parse: (matches, input, context) => {
-      return todayPlainDate(context.timeZone).add({days: parseInt(matches[1], 10)});
+      return makePlainDateResult(todayPlainDate(context.timeZone).add({days: parseInt(matches[1], 10)}));
     }
   },
   {
     regex: /^-(\d+)/, // -#
     parse: (matches, input, context) => {
-      return todayPlainDate(context.timeZone).subtract({days: parseInt(matches[1], 10)});
+      return makePlainDateResult(todayPlainDate(context.timeZone).subtract({days: parseInt(matches[1], 10)}));
     }
   },
   {
@@ -699,7 +714,7 @@ const dateRules = [
       const today = todayPlainDate(context.timeZone);
       const parsedDay = parseInt(matches[1], 10);
       const clampedDay = limitDayToLastOfMonth(today.year, today.month, parsedDay);
-      return new Temporal.PlainDate(today.year, today.month, clampedDay);
+      return makePlainDateResult(new Temporal.PlainDate(today.year, today.month, clampedDay));
     }
   },
   {
@@ -709,7 +724,7 @@ const dateRules = [
       const parsedMonth = parseInt(matches[1], 10);
       const parsedDay = parseInt(matches[2] || 1, 10);
       const clampedDay = limitDayToLastOfMonth(today.year, parsedMonth, parsedDay);
-      return new Temporal.PlainDate(today.year, parsedMonth, clampedDay);
+      return makePlainDateResult(new Temporal.PlainDate(today.year, parsedMonth, clampedDay));
     }
   },
   {
@@ -724,7 +739,7 @@ const dateRules = [
       const parsedMonth = parseInt(matches[1], 10);
       const parsedDay = parseInt(matches[2], 10);
       const clampedDay = limitDayToLastOfMonth(resolvedYear, parsedMonth, parsedDay);
-      return new Temporal.PlainDate(resolvedYear, parsedMonth, clampedDay);
+      return makePlainDateResult(new Temporal.PlainDate(resolvedYear, parsedMonth, clampedDay));
     }
   },
   {
@@ -734,7 +749,7 @@ const dateRules = [
       const parsedMonth = parseInt(matches[2], 10);
       const parsedDay = parseInt(matches[3], 10);
       const clampedDay = limitDayToLastOfMonth(parsedYear, parsedMonth, parsedDay);
-      return new Temporal.PlainDate(parsedYear, parsedMonth, clampedDay);
+      return makePlainDateResult(new Temporal.PlainDate(parsedYear, parsedMonth, clampedDay));
     }
   },
   {
@@ -760,7 +775,7 @@ const dateRules = [
       }
 
       const clampedDay = limitDayToLastOfMonth(year, month, day);
-      return new Temporal.PlainDate(year, month, clampedDay);
+      return makePlainDateResult(new Temporal.PlainDate(year, month, clampedDay));
     }
   },
   {
@@ -801,8 +816,8 @@ function parseDateInternal(input, options = {rules: [], reject: []}) {
 
 export function parseZonedDate(input, options = {rules: [], reject: []}) {
   const result = parseDateInternal(input, options);
-  if (isPlainDate(result)) {
-    return zonedStartOfDay(result, resolveTimeZone(options));
+  if (isPlainDateResult(result)) {
+    return zonedStartOfDay(result.plainDate, resolveTimeZone(options));
   }
   return result;
 }
@@ -977,16 +992,7 @@ function parseTimeInternal(input, options = {rules: [], reject: []}) {
 export function parseZonedTime(input, options = {rules: [], reject: []}) {
   const result = parseTimeInternal(input, options);
   if (isPlainTimeResult(result)) {
-    const today = todayPlainDate(result.timeZone);
-    return new Temporal.PlainDateTime(
-      today.year,
-      today.month,
-      today.day,
-      result.hour,
-      result.minute,
-      result.second,
-      result.millisecond
-    ).toZonedDateTime(result.timeZone, {disambiguation: result.disambiguation});
+    return combineDateAndTime(todayPlainDate(result.timeZone), result, result.timeZone, result.disambiguation);
   }
   return result;
 }
