@@ -263,23 +263,31 @@ function startOfDay(zonedDateTime) {
   return zonedDateTime.startOfDay();
 }
 
-// Returns {matched, value}. matched says whether any rule claimed the input;
-// value is the rule's parse result, null when the input was rejected or could
-// not be parsed. Callers use matched to tell a claimed-but-unparseable input
-// (a final null) apart from one no rule claimed (fall through to looser rules).
+// Returns {matched, value, isStartOfDay}. matched says whether any rule claimed
+// the input; value is the rule's parse result, null when the input was rejected
+// or could not be parsed. Callers use matched to tell a claimed-but-unparseable
+// input (a final null) apart from one no rule claimed (fall through to looser
+// rules). isStartOfDay is true only when a system rule that always returns the
+// start of the day matched.
 function testForMatches(input = '', userRules = [], systemRules = [], userRejectRules = [], systemRejectRules = []) {
   for (const syntax of [...userRejectRules, ...systemRejectRules]) {
     if (syntax.regex.test(input)) {
-      return {matched: true, value: null};
+      return {matched: true, value: null, isStartOfDay: false};
     }
   }
-  for (const syntax of [...userRules, ...systemRules]) {
+  for (const syntax of userRules) {
     if (syntax.regex.test(input)) {
       const matches = input.match(syntax.regex);
-      return {matched: true, value: syntax.parse(matches, input)};
+      return {matched: true, value: syntax.parse(matches, input), isStartOfDay: false};
     }
   }
-  return {matched: false, value: null};
+  for (const syntax of systemRules) {
+    if (syntax.regex.test(input)) {
+      const matches = input.match(syntax.regex);
+      return {matched: true, value: syntax.parse(matches, input), isStartOfDay: Boolean(syntax.isStartOfDay)};
+    }
+  }
+  return {matched: false, value: null, isStartOfDay: false};
 }
 
 export function parseZonedDateAndTime(input, options = {rules: [], reject: [], preferTime: false, defaultDate: null}) {
@@ -435,9 +443,10 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
 
   let datePart = parts.shift() || input;
   const hasTimePart = parts.length > 0;
-  let timePart = parts.join(' ') || '00:00:00';
+  let timePart = hasTimePart ? parts.join(' ') : null;
 
-  if (isLikelyISOFormat(input)) {
+  const likelyISO = isLikelyISOFormat(input);
+  if (likelyISO) {
     datePart = input;
     timePart = null;
   }
@@ -459,7 +468,13 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     }
   }
 
-  let parsedDate = datePart !== null ? parseZonedDate(datePart, childOptions) : null;
+  let parsedDate = null;
+  let dateIsStartOfDay = false;
+  if (datePart !== null) {
+    const dateResult = parseZonedDateInternal(datePart, childOptions);
+    parsedDate = dateResult.value;
+    dateIsStartOfDay = dateResult.isStartOfDay;
+  }
   if (!parsedDate && !isZonedDateTime(timePart)) {
     const likelyTime = parseZonedTime(input, childOptions);
     if (isZonedDateTime(likelyTime)) {
@@ -474,8 +489,22 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
     parsedDate = startOfDay(nowZoned(timePart.timeZoneId));
   }
 
-  const parsedTime = isZonedDateTime(timePart) ? timePart : parseZonedTime(timePart, childOptions);
-  if (hasTimePart && !isLikelyISOFormat(input) && !isZonedDateTime(parsedTime)) {
+  // A date-only input carries no time part (and was not parsed as a time-only
+  // input or full ISO timestamp). Built-in date rules already return the start
+  // of the day, including days whose midnight a daylight transition skips; a
+  // system Date fallback for a partial date such as "2026" or "2026-04" can
+  // carry a time of day, so normalize it to the start of the day here.
+  if (!hasTimePart && !likelyISO && timePart === null) {
+    if (isZonedDateTime(parsedDate)) {
+      return projectResultTimeZone(dateIsStartOfDay ? parsedDate : startOfDay(parsedDate), resultTimeZone);
+    }
+    return parsedDate;
+  }
+
+  const parsedTime = isZonedDateTime(timePart)
+    ? timePart
+    : (timePart !== null ? parseZonedTime(timePart, childOptions) : null);
+  if (hasTimePart && !likelyISO && !isZonedDateTime(parsedTime)) {
     // The input carried a time part that no rule could parse, so the parse
     // failed. Returning the date alone would silently drop the time.
     return null;
@@ -509,23 +538,23 @@ export function parseZonedDateAndTime(input, options = {rules: [], reject: [], p
   return parsedDate;
 }
 
-export function parseZonedDate(input, options = {rules: [], reject: []}) {
+function parseZonedDateInternal(input, options = {rules: [], reject: []}) {
   const timeZone = resolveTimeZone(options);
 
   if (isZonedDateTime(input)) {
-    return input;
+    return {value: input, isStartOfDay: false};
   }
 
   if (isDate(input)) {
-    return dateToZonedDateTime(input, timeZone);
+    return {value: dateToZonedDateTime(input, timeZone), isStartOfDay: false};
   }
 
   if (isTimeStamp(input)) {
-    return Temporal.Instant.fromEpochMilliseconds(input).toZonedDateTimeISO(timeZone);
+    return {value: Temporal.Instant.fromEpochMilliseconds(input).toZonedDateTimeISO(timeZone), isStartOfDay: false};
   }
 
   if (isNotValid(input)) {
-    return input;
+    return {value: input, isStartOfDay: false};
   }
 
   input = input.toString().trim();
@@ -533,30 +562,35 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
   const parseRules = [
     {
       regex: /^c$/i,
+      isStartOfDay: true,
       parse: () => {
         return startOfDay(nowZoned(timeZone));
       }
     },
     {
       regex: /^t$/i,
+      isStartOfDay: true,
       parse: () => {
         return startOfDay(nowZoned(timeZone).add({days: 1}));
       }
     },
     {
       regex: /^y$/i,
+      isStartOfDay: true,
       parse: () => {
         return startOfDay(nowZoned(timeZone).subtract({days: 1}));
       }
     },
     {
       regex: /^f$/i,
+      isStartOfDay: true,
       parse: () => {
         return startOfDay(nowZoned(timeZone).with({day: 1}));
       }
     },
     {
       regex: /^l$/i,
+      isStartOfDay: true,
       parse: () => {
         const now = nowZoned(timeZone);
         return startOfDay(now.with({day: now.daysInMonth}));
@@ -564,18 +598,21 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
     },
     {
       regex: /^\+(\d+)/, // +#
+      isStartOfDay: true,
       parse: (matches) => {
         return startOfDay(nowZoned(timeZone).add({days: parseInt(matches[1], 10)}));
       }
     },
     {
       regex: /^-(\d+)/, // -#
+      isStartOfDay: true,
       parse: (matches) => {
         return startOfDay(nowZoned(timeZone).subtract({days: parseInt(matches[1], 10)}));
       }
     },
     {
       regex: /^(\d{1,2})$/, // DD
+      isStartOfDay: true,
       parse: (matches) => {
         const now = nowZoned(timeZone);
         const parsedDay = parseInt(matches[1], 10);
@@ -585,6 +622,7 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
     },
     {
       regex: /^(\d{1,2})[\/\\\-.,;](\d{1,2})?$/, // MM/ or MM/DD
+      isStartOfDay: true,
       parse: (matches) => {
         const now = nowZoned(timeZone);
         const parsedMonth = parseInt(matches[1], 10);
@@ -595,6 +633,7 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
     },
     {
       regex: /^(\d{1,2})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{2,4})?$/, // MM/DD/ or MM/DD/YYYY or MM/DD/YY
+      isStartOfDay: true,
       parse: (matches) => {
         let year = matches[3];
         if (year?.length === 2) {
@@ -611,6 +650,7 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
     },
     {
       regex: /^(\d{4})[\/\\\-.,;](\d{1,2})[\/\\\-.,;](\d{1,2})$/, // YYYY-MM-DD
+      isStartOfDay: true,
       parse: (matches) => {
         const parsedYear = parseInt(matches[1], 10);
         const parsedMonth = parseInt(matches[2], 10);
@@ -622,6 +662,7 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
     },
     {
       regex: /^(\d{8})$/,
+      isStartOfDay: true,
       parse: (matches, input) => {
         // YYYYMMDD
         let year = parseInt(input.substring(0, 4), 10);
@@ -655,11 +696,15 @@ export function parseZonedDate(input, options = {rules: [], reject: []}) {
     }
   ];
 
-  const {value: result} = testForMatches(input, options.rules, parseRules, options.reject);
+  const {value: result, isStartOfDay} = testForMatches(input, options.rules, parseRules, options.reject);
   if (isDate(result)) {
-    return dateToZonedDateTime(result, timeZone);
+    return {value: dateToZonedDateTime(result, timeZone), isStartOfDay: false};
   }
-  return result;
+  return {value: result, isStartOfDay};
+}
+
+export function parseZonedDate(input, options = {rules: [], reject: []}) {
+  return parseZonedDateInternal(input, options).value;
 }
 
 export function parseZonedTime(input, options = {rules: [], reject: []}) {
